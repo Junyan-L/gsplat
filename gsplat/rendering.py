@@ -522,7 +522,8 @@ def rasterization(
                 sh_degree, dirs, shs, masks=masks
             )  # [..., C, N, 3]
         # make it apple-to-apple with Inria's CUDA Backend.
-        colors = torch.clamp_min(colors + 0.5, 0.0)
+        # colors = torch.clamp_min(colors + 0.5, 0.0)
+        colors = torch.clamp_min((colors+0.5)*1000, 0.0)
 
     # If in distributed mode, we need to scatter the GSs to the destination ranks, based
     # on which cameras they are visible to, which we already figured out in the projection
