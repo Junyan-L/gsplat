@@ -75,6 +75,34 @@ __global__ void projection_ewa_3dgs_fused_fwd_kernel(
         return;
     }
 
+    // check if the Gaussian is blocked by the black sphere (sun)
+    // The black sphere is assumed to be centered at (0,0,0) in world space
+    vec3 solar_center_world = vec3(0.f, 0.f, 0.f); // black sphere center in world space
+    vec3 solar_center_cam;
+    posW2C(R, t, solar_center_world, solar_center_cam);
+    float dist_to_solar_center = glm::length(mean_c - solar_center_cam);
+    if (dist_to_solar_center < 1.0f) {
+        // in the middle of the black sphere(sun)
+        radii[idx * 2] = 0;
+        radii[idx * 2 + 1] = 0;
+        return;
+    }
+    // check if blocked by the black sphere
+    // assume the black sphere has a radius of 1.0
+    float a = glm::dot(mean_c, mean_c);
+    float b = 2.0f * glm::dot(- solar_center_cam, mean_c);
+    float c = glm::dot(solar_center_cam, solar_center_cam) - 1.0f * 1.0f;
+
+    float discriminant = b * b - 4 * a * c;
+    float dist_gaussian = glm::length(mean_c);
+    float dist_solar = glm::length(solar_center_cam);
+    if (discriminant >= 0 && dist_gaussian > dist_solar) {
+        // the Gaussian is blocked by the black sphere
+        radii[idx * 2] = 0;
+        radii[idx * 2 + 1] = 0;
+        return;
+    }
+
     // transform Gaussian covariance to camera space
     mat3 covar;
     if (covars != nullptr) {
