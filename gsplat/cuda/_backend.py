@@ -1,7 +1,7 @@
 """
 Trigger compiling (for debugging):
 
-VERBOSE=1 FAST_COMPILE=1 TORCH_CUDA_ARCH_LIST="8.9" python -c "from gsplat.cuda._backend import _C"
+VERBOSE=1 FAST_COMPILE=1 DEBUG_LINE_INFO=1 TORCH_CUDA_ARCH_LIST="8.9" python -c "from gsplat.cuda._backend import _C"
 """
 
 import glob
@@ -28,6 +28,7 @@ FAST_COMPILE = os.getenv("FAST_COMPILE", "0") == "1"
 VERBOSE = os.getenv("VERBOSE", "0") == "1"
 MAX_JOBS = os.getenv("MAX_JOBS")
 USE_PRECOMPILED_HEADERS = os.getenv("USE_PRECOMPILED_HEADERS", "0") == "1"
+DEBUG_LINE_INFO = os.getenv("DEBUG_LINE_INFO", "0") == "1"
 need_to_unset_max_jobs = False
 if not MAX_JOBS:
     need_to_unset_max_jobs = True
@@ -178,6 +179,9 @@ except ImportError:
         extra_cuda_cflags = [opt_level]
         if not NO_FAST_MATH:
             extra_cuda_cflags += ["-use_fast_math"]
+        if DEBUG_LINE_INFO:
+            extra_cflags += ["-g"]
+            extra_cuda_cflags += ["-G", "-lineinfo"]
         sources = (
             list(glob.glob(os.path.join(PATH, "csrc/*.cu")))
             + list(glob.glob(os.path.join(PATH, "csrc/*.cpp")))
