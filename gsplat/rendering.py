@@ -67,6 +67,7 @@ def rasterization(
     # rolling shutter
     rolling_shutter: RollingShutterType = RollingShutterType.GLOBAL,
     viewmats_rs: Optional[Tensor] = None,  # [..., C, 4, 4]
+    is_additive: bool = False,
 ) -> Tuple[Tensor, Tensor, Dict]:
     """Rasterize a set of 3D Gaussians (N) to a batch of image planes (C).
 
@@ -282,6 +283,8 @@ def rasterization(
         # convert covars from 3x3 matrix to upper-triangular 6D vector
         tri_indices = ([0, 0, 0, 1, 1, 2], [0, 1, 2, 1, 2, 2])
         covars = covars[..., tri_indices[0], tri_indices[1]]
+    if is_additive:
+        opacities = torch.ones_like(opacities, requires_grad=False)
     assert opacities.shape == batch_dims + (N,), opacities.shape
     assert viewmats.shape == batch_dims + (C, 4, 4), viewmats.shape
     assert Ks.shape == batch_dims + (C, 3, 3), Ks.shape
@@ -449,7 +452,7 @@ def rasterization(
         batch_ids, camera_ids, gaussian_ids = None, None, None
         image_ids = None
 
-    if compensations is not None:
+    if compensations is not None and not is_additive:
         opacities = opacities * compensations
 
     meta.update(
@@ -699,6 +702,7 @@ def rasterization(
                     ftheta_coeffs=ftheta_coeffs,
                     rolling_shutter=rolling_shutter,
                     viewmats_rs=viewmats_rs,
+                    is_additive=is_additive,
                 )
             else:
                 render_colors_, render_alphas_ = rasterize_to_pixels(
@@ -714,6 +718,7 @@ def rasterization(
                     backgrounds=backgrounds_chunk,
                     packed=packed,
                     absgrad=absgrad,
+                    is_additive=is_additive,
                 )
             render_colors.append(render_colors_)
             render_alphas.append(render_alphas_)
@@ -742,6 +747,7 @@ def rasterization(
                 ftheta_coeffs=ftheta_coeffs,
                 rolling_shutter=rolling_shutter,
                 viewmats_rs=viewmats_rs,
+                is_additive=is_additive,
             )
         else:
             render_colors, render_alphas = rasterize_to_pixels(
@@ -757,6 +763,7 @@ def rasterization(
                 backgrounds=backgrounds,
                 packed=packed,
                 absgrad=absgrad,
+                is_additive=is_additive,
             )
     if render_mode in ["ED", "RGB+ED"]:
         # normalize the accumulated depth to get the expected depth

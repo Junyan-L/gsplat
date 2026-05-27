@@ -53,7 +53,8 @@ __global__ void rasterize_to_pixels_from_world_3dgs_fwd_kernel(
     scalar_t
         *__restrict__ render_colors,      // [B, C, image_height, image_width, CDIM]
     scalar_t *__restrict__ render_alphas, // [B, C, image_height, image_width, 1]
-    int32_t *__restrict__ last_ids        // [B, C, image_height, image_width]
+    int32_t *__restrict__ last_ids,       // [B, C, image_height, image_width]
+    const bool is_additive
 ) {
     // each thread draws one pixel, but also timeshares caching gaussians in a
     // shared tile
@@ -257,8 +258,8 @@ __global__ void rasterize_to_pixels_from_world_3dgs_fwd_kernel(
                 continue;
             }
 
-            const float next_T = T * (1.0f - alpha);
-            if (next_T <= 1e-4f) { // this pixel is done: exclusive
+            const float next_T = is_additive ? 1.0f : (T * (1.0f - alpha));
+            if (!is_additive && (next_T <= 1e-4f)) { // this pixel is done: exclusive
                 done = true;
                 break;
             }
@@ -326,7 +327,8 @@ void launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel(
     // outputs
     at::Tensor renders, // [..., C, image_height, image_width, channels]
     at::Tensor alphas,  // [..., C, image_height, image_width]
-    at::Tensor last_ids // [..., C, image_height, image_width]
+    at::Tensor last_ids, // [..., C, image_height, image_width]
+    const bool is_additive
 ) {
     // Note: quats need to be normalized before passing in.
 
@@ -408,7 +410,8 @@ void launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel(
             flatten_ids.data_ptr<int32_t>(),
             renders.data_ptr<float>(),
             alphas.data_ptr<float>(),
-            last_ids.data_ptr<int32_t>()
+            last_ids.data_ptr<int32_t>(),
+            is_additive
         );
 }
 
@@ -441,7 +444,8 @@ void launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel(
         const at::Tensor flatten_ids,                                          \
         const at::Tensor renders,                                              \
         const at::Tensor alphas,                                               \
-        const at::Tensor last_ids                                               \
+        const at::Tensor last_ids,                                             \
+        const bool is_additive                                                 \
     );                                                                        
 
 __INS__(1)

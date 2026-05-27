@@ -62,7 +62,8 @@ __global__ void rasterize_to_pixels_from_world_3dgs_bwd_kernel(
     vec4 *__restrict__ v_quats,        // [B, N, 4]
     vec3 *__restrict__ v_scales,       // [B, N, 3]
     scalar_t *__restrict__ v_colors,   // [B, C, N, CDIM] or [nnz, CDIM]
-    scalar_t *__restrict__ v_opacities // [B, C, N] or [nnz]
+    scalar_t *__restrict__ v_opacities, // [B, C, N] or [nnz]
+    const bool is_additive
 ) {
     auto block = cg::this_thread_block();
     uint32_t iid = block.group_index().x;
@@ -305,8 +306,10 @@ __global__ void rasterize_to_pixels_from_world_3dgs_bwd_kernel(
             // initialize everything to 0, only set if the lane is valid
             if (valid) {
                 // compute the current T for this gaussian
-                float ra = 1.0f / (1.0f - alpha);
-                T *= ra;
+                float ra = is_additive ? 1.0f : (1.0f / (1.0f - alpha));
+                if (!is_additive) {
+                    T *= ra;
+                }
                 // update v_rgb for this gaussian
                 const float fac = alpha * T;
 #pragma unroll
@@ -315,21 +318,27 @@ __global__ void rasterize_to_pixels_from_world_3dgs_bwd_kernel(
                 }
                 // contribution from this pixel
                 float v_alpha = 0.f;
-#pragma unroll
-                for (uint32_t k = 0; k < CDIM; ++k) {
-                    v_alpha += (rgbs_batch[t * CDIM + k] * T - buffer[k] * ra) *
-                               v_render_c[k];
-                }
-
-                v_alpha += T_final * ra * v_render_a;
-                // contribution from background pixel
-                if (backgrounds != nullptr) {
-                    float accum = 0.f;
+                if (is_additive) {
 #pragma unroll
                     for (uint32_t k = 0; k < CDIM; ++k) {
-                        accum += backgrounds[k] * v_render_c[k];
+                        v_alpha += rgbs_batch[t * CDIM + k] * v_render_c[k];
                     }
-                    v_alpha += -T_final * ra * accum;
+                } else {
+#pragma unroll
+                    for (uint32_t k = 0; k < CDIM; ++k) {
+                        v_alpha += (rgbs_batch[t * CDIM + k] * T - buffer[k] * ra) *
+                                   v_render_c[k];
+                    }
+                    v_alpha += T_final * ra * v_render_a;
+                    // contribution from background pixel
+                    if (backgrounds != nullptr) {
+                        float accum = 0.f;
+#pragma unroll
+                        for (uint32_t k = 0; k < CDIM; ++k) {
+                            accum += backgrounds[k] * v_render_c[k];
+                        }
+                        v_alpha += -T_final * ra * accum;
+                    }
                 }
 
                 if (opac * vis <= 0.999f) {
@@ -350,9 +359,11 @@ __global__ void rasterize_to_pixels_from_world_3dgs_bwd_kernel(
                     v_opacity_local = vis * v_alpha;
                 }
 
+                if (!is_additive) {
 #pragma unroll
-                for (uint32_t k = 0; k < CDIM; ++k) {
-                    buffer[k] += rgbs_batch[t * CDIM + k] * fac;
+                    for (uint32_t k = 0; k < CDIM; ++k) {
+                        buffer[k] += rgbs_batch[t * CDIM + k] * fac;
+                    }
                 }
             }
             warpSum<CDIM>(v_rgb_local, warp);
@@ -433,7 +444,8 @@ void launch_rasterize_to_pixels_from_world_3dgs_bwd_kernel(
     at::Tensor v_quats,      // [..., N, 4]
     at::Tensor v_scales,     // [..., N, 3]
     at::Tensor v_colors,     // [..., C, N, 3] or [nnz, 3]
-    at::Tensor v_opacities   // [..., C, N] or [nnz]
+    at::Tensor v_opacities,  // [..., C, N] or [nnz]
+    const bool is_additive
 ) {
     bool packed = opacities.dim() == 1;
     assert (packed == false); // only support non-packed for now
@@ -525,7 +537,8 @@ void launch_rasterize_to_pixels_from_world_3dgs_bwd_kernel(
             reinterpret_cast<vec4 *>(v_quats.data_ptr<float>()),
             reinterpret_cast<vec3 *>(v_scales.data_ptr<float>()),
             v_colors.data_ptr<float>(),
-            v_opacities.data_ptr<float>()
+            v_opacities.data_ptr<float>(),
+            is_additive
         );
 }
 
@@ -564,7 +577,8 @@ void launch_rasterize_to_pixels_from_world_3dgs_bwd_kernel(
         at::Tensor v_quats,                                                    \
         at::Tensor v_scales,                                                   \
         at::Tensor v_colors,                                                   \
-        at::Tensor v_opacities                                                 \
+        at::Tensor v_opacities,                                                \
+        const bool is_additive                                                 \
     );
 
 __INS__(1)

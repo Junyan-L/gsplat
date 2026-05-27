@@ -92,6 +92,7 @@ class DefaultStrategy(Strategy):
     revised_opacity: bool = False
     verbose: bool = False
     key_for_gradient: Literal["means2d", "gradient_2dgs"] = "means2d"
+    is_additive: bool = False
 
     def initialize_state(self, scene_scale: float = 1.0) -> Dict[str, Any]:
         """Initialize and return the running state for this strategy.
@@ -147,7 +148,11 @@ class DefaultStrategy(Strategy):
         assert (
             self.key_for_gradient in info
         ), "The 2D means of the Gaussians is required but missing."
-        info[self.key_for_gradient].retain_grad()
+        # Guard: with_ut=True uses a non-differentiable projection so means2d
+        # will have requires_grad=False; retain_grad() would raise a RuntimeError.
+        grad_tensor = info[self.key_for_gradient]
+        if grad_tensor.requires_grad:
+            grad_tensor.retain_grad()
 
     def step_post_backward(
         self,
@@ -193,12 +198,13 @@ class DefaultStrategy(Strategy):
             torch.cuda.empty_cache()
 
         if step % self.reset_every == 0 & step > 0:
-            reset_opa(
-                params=params,
-                optimizers=optimizers,
-                state=state,
-                value=self.prune_opa * 2.0,
-            )
+            if not self.is_additive:
+                reset_opa(
+                    params=params,
+                    optimizers=optimizers,
+                    state=state,
+                    value=self.prune_opa * 2.0,
+                )
 
     def _update_state(
         self,
@@ -218,23 +224,34 @@ class DefaultStrategy(Strategy):
             assert key in info, f"{key} is required but missing."
 
         # normalize grads to [-1, 1] screen space
-        if self.absgrad:
-            grads = info[self.key_for_gradient].absgrad.clone()
+        # Guard: with_ut uses a non-differentiable projection, so means2d may
+        # not have gradients. We detect this and skip gradient accumulation.
+        grad_tensor = info[self.key_for_gradient]
+        has_grad = grad_tensor.requires_grad and (
+            (self.absgrad and hasattr(grad_tensor, "absgrad") and grad_tensor.absgrad is not None)
+            or (not self.absgrad and grad_tensor.grad is not None)
+        )
+        if has_grad:
+            if self.absgrad:
+                grads = grad_tensor.absgrad.clone()
+            else:
+                grads = grad_tensor.grad.clone()
+            grads[..., 0] *= info["width"] / 2.0 * info["n_cameras"]
+            grads[..., 1] *= info["height"] / 2.0 * info["n_cameras"]
         else:
-            grads = info[self.key_for_gradient].grad.clone()
-        grads[..., 0] *= info["width"] / 2.0 * info["n_cameras"]
-        grads[..., 1] *= info["height"] / 2.0 * info["n_cameras"]
+            grads = None  # no 2D gradient available (e.g. with_ut path)
 
         # initialize state on the first run
         n_gaussian = len(list(params.values())[0])
+        device = grad_tensor.device
 
         if state["grad2d"] is None:
-            state["grad2d"] = torch.zeros(n_gaussian, device=grads.device)
+            state["grad2d"] = torch.zeros(n_gaussian, device=device)
         if state["count"] is None:
-            state["count"] = torch.zeros(n_gaussian, device=grads.device)
+            state["count"] = torch.zeros(n_gaussian, device=device)
         if self.refine_scale2d_stop_iter > 0 and state["radii"] is None:
             assert "radii" in info, "radii is required but missing."
-            state["radii"] = torch.zeros(n_gaussian, device=grads.device)
+            state["radii"] = torch.zeros(n_gaussian, device=device)
 
         # update the running state
         if packed:
@@ -245,12 +262,14 @@ class DefaultStrategy(Strategy):
             # grads is [C, N, 2]
             sel = (info["radii"] > 0.0).all(dim=-1)  # [C, N]
             gs_ids = torch.where(sel)[1]  # [nnz]
-            grads = grads[sel]  # [nnz, 2]
+            if grads is not None:
+                grads = grads[sel]  # [nnz, 2]
             radii = info["radii"][sel].max(dim=-1).values  # [nnz]
-        state["grad2d"].index_add_(0, gs_ids, grads.norm(dim=-1))
-        state["count"].index_add_(
-            0, gs_ids, torch.ones_like(gs_ids, dtype=torch.float32)
-        )
+        if grads is not None:
+            state["grad2d"].index_add_(0, gs_ids, grads.norm(dim=-1))
+            state["count"].index_add_(
+                0, gs_ids, torch.ones_like(gs_ids, dtype=torch.float32)
+            )
         if self.refine_scale2d_stop_iter > 0:
             # Should be ideally using scatter max
             state["radii"][gs_ids] = torch.maximum(

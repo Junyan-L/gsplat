@@ -46,7 +46,8 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
     vec2 *__restrict__ v_means2d,      // [..., N, 2] or [nnz, 2]
     vec3 *__restrict__ v_conics,       // [..., N, 3] or [nnz, 3]
     scalar_t *__restrict__ v_colors,   // [..., N, CDIM] or [nnz, CDIM]
-    scalar_t *__restrict__ v_opacities // [..., N] or [nnz]
+    scalar_t *__restrict__ v_opacities, // [..., N] or [nnz]
+    const bool is_additive
 ) {
     auto block = cg::this_thread_block();
     uint32_t image_id = block.group_index().x;
@@ -192,8 +193,10 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
             // initialize everything to 0, only set if the lane is valid
             if (valid) {
                 // compute the current T for this gaussian
-                float ra = 1.0f / (1.0f - alpha);
-                T *= ra;
+                float ra = is_additive ? 1.0f : (1.0f / (1.0f - alpha));
+                if (!is_additive) {
+                    T *= ra;
+                }
                 // update v_rgb for this gaussian
                 const float fac = alpha * T;
 #pragma unroll
@@ -202,23 +205,28 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
                 }
                 // contribution from this pixel
                 float v_alpha = 0.f;
-#pragma unroll
-                for (uint32_t k = 0; k < CDIM; ++k) {
-                    v_alpha += (rgbs_batch[t * CDIM + k] * T - buffer[k] * ra) *
-                               v_render_c[k];
-                }
-
-                v_alpha += T_final * ra * v_render_a;
-                // contribution from background pixel
-                if (backgrounds != nullptr) {
-                    float accum = 0.f;
+                if (is_additive) {
 #pragma unroll
                     for (uint32_t k = 0; k < CDIM; ++k) {
-                        accum += backgrounds[k] * v_render_c[k];
+                        v_alpha += rgbs_batch[t * CDIM + k] * v_render_c[k];
                     }
-                    v_alpha += -T_final * ra * accum;
+                } else {
+#pragma unroll
+                    for (uint32_t k = 0; k < CDIM; ++k) {
+                        v_alpha += (rgbs_batch[t * CDIM + k] * T - buffer[k] * ra) *
+                                   v_render_c[k];
+                    }
+                    v_alpha += T_final * ra * v_render_a;
+                    // contribution from background pixel
+                    if (backgrounds != nullptr) {
+                        float accum = 0.f;
+#pragma unroll
+                        for (uint32_t k = 0; k < CDIM; ++k) {
+                            accum += backgrounds[k] * v_render_c[k];
+                        }
+                        v_alpha += -T_final * ra * accum;
+                    }
                 }
-
                 if (opac * vis <= 0.999f) {
                     const float v_sigma = -opac * vis * v_alpha;
                     v_conic_local = {
@@ -236,9 +244,11 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
                     v_opacity_local = vis * v_alpha;
                 }
 
+                if (!is_additive) {
 #pragma unroll
-                for (uint32_t k = 0; k < CDIM; ++k) {
-                    buffer[k] += rgbs_batch[t * CDIM + k] * fac;
+                    for (uint32_t k = 0; k < CDIM; ++k) {
+                        buffer[k] += rgbs_batch[t * CDIM + k] * fac;
+                    }
                 }
             }
             warpSum<CDIM>(v_rgb_local, warp);
@@ -304,7 +314,8 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
     at::Tensor v_means2d,                   // [..., N, 2] or [nnz, 2]
     at::Tensor v_conics,                    // [..., N, 3] or [nnz, 3]
     at::Tensor v_colors,                    // [..., N, 3] or [nnz, 3]
-    at::Tensor v_opacities                  // [..., N] or [nnz]
+    at::Tensor v_opacities,                 // [..., N] or [nnz]
+    const bool is_additive
 ) {
     bool packed = means2d.dim() == 2;
 
@@ -375,7 +386,8 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
             reinterpret_cast<vec2 *>(v_means2d.data_ptr<float>()),
             reinterpret_cast<vec3 *>(v_conics.data_ptr<float>()),
             v_colors.data_ptr<float>(),
-            v_opacities.data_ptr<float>()
+            v_opacities.data_ptr<float>(),
+            is_additive
         );
 }
 
@@ -403,7 +415,8 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
         at::Tensor v_means2d,                                                  \
         at::Tensor v_conics,                                                   \
         at::Tensor v_colors,                                                   \
-        at::Tensor v_opacities                                                 \
+        at::Tensor v_opacities,                                                \
+        const bool is_additive                                                 \
     );
 
 __INS__(1)
