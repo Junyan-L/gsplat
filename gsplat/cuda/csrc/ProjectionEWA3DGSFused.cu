@@ -3,6 +3,7 @@
 #include <ATen/cuda/Atomic.cuh>
 #include <c10/cuda/CUDAStream.h>
 #include <cooperative_groups.h>
+#include <cstdlib>
 
 #include "Common.h"
 #include "Projection.h"
@@ -11,6 +12,24 @@
 namespace gsplat {
 
 namespace cg = cooperative_groups;
+
+// Radius of the opaque solar body used by the occlusion culls below, in world
+// units. 1.0 reproduces the historical behaviour; <= 0 disables both culls so
+// the caller can model the occlusion itself (aster's `sphere_occlusion=smooth`
+// applies a continuous Gaussian-CDF visibility factor instead, which the binary
+// cull here cannot express -- it decides per Gaussian *centre*, so a Gaussian
+// straddling the surface is either drawn whole or dropped whole).
+//
+// Passed by environment variable rather than as a plumbed argument because
+// `radius_clip` alone threads through five files and four projection variants,
+// and only this one kernel has the sphere. Read once per process.
+static float solar_occluder_radius() {
+    static const float r = []() {
+        const char *e = std::getenv("GSPLAT_SOLAR_OCCLUDER_R");
+        return e ? std::atof(e) : 1.0f;
+    }();
+    return r;
+}
 
 template <typename scalar_t>
 __global__ void projection_ewa_3dgs_fused_fwd_kernel(
@@ -30,6 +49,7 @@ __global__ void projection_ewa_3dgs_fused_fwd_kernel(
     const float near_plane,
     const float far_plane,
     const float radius_clip,
+    const float occluder_radius,
     const CameraModelType camera_model,
     // outputs
     int32_t *__restrict__ radii,         // [B, C, N, 2]
@@ -75,32 +95,38 @@ __global__ void projection_ewa_3dgs_fused_fwd_kernel(
         return;
     }
 
-    // check if the Gaussian is blocked by the black sphere (sun)
-    // The black sphere is assumed to be centered at (0,0,0) in world space
-    vec3 solar_center_world = vec3(0.f, 0.f, 0.f); // black sphere center in world space
-    vec3 solar_center_cam;
-    posW2C(R, t, solar_center_world, solar_center_cam);
-    float dist_to_solar_center = glm::length(mean_c - solar_center_cam);
-    if (dist_to_solar_center < 1.0f) {
-        // in the middle of the black sphere(sun)
-        radii[idx * 2] = 0;
-        radii[idx * 2 + 1] = 0;
-        return;
-    }
-    // check if blocked by the black sphere
-    // assume the black sphere has a radius of 1.0
-    float a = glm::dot(mean_c, mean_c);
-    float b = 2.0f * glm::dot(- solar_center_cam, mean_c);
-    float c = glm::dot(solar_center_cam, solar_center_cam) - 1.0f * 1.0f;
+    // Occlusion by the opaque solar body, centred at the origin in world space.
+    // Both tests are correct for a *point*; they are binary for an extended
+    // Gaussian, which is why occluder_radius <= 0 exists -- see the note above
+    // solar_occluder_radius().
+    if (occluder_radius > 0.f) {
+        vec3 solar_center_world = vec3(0.f, 0.f, 0.f);
+        vec3 solar_center_cam;
+        posW2C(R, t, solar_center_world, solar_center_cam);
+        // |mean_c - solar_center_cam| is the Gaussian's heliocentric radius.
+        float dist_to_solar_center = glm::length(mean_c - solar_center_cam);
+        if (dist_to_solar_center < occluder_radius) {
+            // inside the body
+            radii[idx * 2] = 0;
+            radii[idx * 2 + 1] = 0;
+            return;
+        }
+        // Does the ray camera->Gaussian pierce the sphere, i.e. does the
+        // Gaussian project inside the solar disc?
+        float a = glm::dot(mean_c, mean_c);
+        float b = 2.0f * glm::dot(- solar_center_cam, mean_c);
+        float c = glm::dot(solar_center_cam, solar_center_cam) -
+                  occluder_radius * occluder_radius;
 
-    float discriminant = b * b - 4 * a * c;
-    float dist_gaussian = glm::length(mean_c);
-    float dist_solar = glm::length(solar_center_cam);
-    if (discriminant >= 0 && dist_gaussian > dist_solar) {
-        // the Gaussian is blocked by the black sphere
-        radii[idx * 2] = 0;
-        radii[idx * 2 + 1] = 0;
-        return;
+        float discriminant = b * b - 4 * a * c;
+        float dist_gaussian = glm::length(mean_c);
+        float dist_solar = glm::length(solar_center_cam);
+        if (discriminant >= 0 && dist_gaussian > dist_solar) {
+            // projects inside the disc and lies beyond the body's centre plane
+            radii[idx * 2] = 0;
+            radii[idx * 2 + 1] = 0;
+            return;
+        }
     }
 
     // transform Gaussian covariance to camera space
@@ -305,6 +331,7 @@ void launch_projection_ewa_3dgs_fused_fwd_kernel(
                     near_plane,
                     far_plane,
                     radius_clip,
+                    solar_occluder_radius(),
                     camera_model,
                     radii.data_ptr<int32_t>(),
                     means2d.data_ptr<scalar_t>(),
