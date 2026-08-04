@@ -235,9 +235,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> rasterize_to_pixels_3dgs_fwd(
     // intersections
     const at::Tensor tile_offsets, // [..., tile_height, tile_width]
     const at::Tensor flatten_ids,  // [n_isects]
-    const bool is_additive = false
+    const bool is_additive = false,
+    // per-pixel solar occlusion, both empty to disable (SolarOcclusion.cuh)
+    const at::optional<at::Tensor> occ_los = c10::nullopt,   // [..., N, 2]
+    const at::optional<at::Tensor> occ_params = c10::nullopt // [..., 8]
 );
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
 rasterize_to_pixels_3dgs_bwd(
     // Gaussian parameters
     const at::Tensor means2d,                   // [..., N, 2] or [nnz, 2]
@@ -261,7 +264,10 @@ rasterize_to_pixels_3dgs_bwd(
     const at::Tensor v_render_alphas, // [..., image_height, image_width, 1]
     // options
     bool absgrad,
-    const bool is_additive = false
+    const bool is_additive = false,
+    // per-pixel solar occlusion, both empty to disable (SolarOcclusion.cuh)
+    const at::optional<at::Tensor> occ_los = c10::nullopt,   // [..., N, 2]
+    const at::optional<at::Tensor> occ_params = c10::nullopt // [..., 8]
 );
 
 // Rasterize 3D Gaussian, but only return the indices of gaussians and pixels.

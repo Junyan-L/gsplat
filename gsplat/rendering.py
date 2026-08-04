@@ -68,6 +68,9 @@ def rasterization(
     rolling_shutter: RollingShutterType = RollingShutterType.GLOBAL,
     viewmats_rs: Optional[Tensor] = None,  # [..., C, 4, 4]
     is_additive: bool = False,
+    # per-pixel occlusion by an opaque sphere at the world origin
+    occ_los: Optional[Tensor] = None,  # [..., N, 2] or [..., C, N, 2]
+    occluder_radius: float = 0.0,
 ) -> Tuple[Tensor, Tensor, Dict]:
     """Rasterize a set of 3D Gaussians (N) to a batch of image planes (C).
 
@@ -286,6 +289,9 @@ def rasterization(
     if is_additive:
         opacities = torch.ones_like(opacities, requires_grad=False)
     assert opacities.shape == batch_dims + (N,), opacities.shape
+    assert not (
+        occ_los is not None and distributed
+    ), "per-pixel occlusion does not follow Gaussians across the distributed scatter"
     assert viewmats.shape == batch_dims + (C, 4, 4), viewmats.shape
     assert Ks.shape == batch_dims + (C, 3, 3), Ks.shape
     assert render_mode in ["RGB", "D", "ED", "RGB+D", "RGB+ED"], render_mode
@@ -454,6 +460,47 @@ def rasterization(
 
     if compensations is not None and not is_additive:
         opacities = opacities * compensations
+
+    # Per-pixel occlusion by an opaque sphere centred on the world origin.
+    # `occ_los` carries the two per-Gaussian line-of-sight terms the kernel
+    # needs -- the centre's camera-space z and 1/sigma along the ray -- and is
+    # laid out here exactly like `opacities`; the per-image geometry is derived
+    # from the cameras. See SolarOcclusion.cuh for what the kernel does with it.
+    occ_params = None
+    if occ_los is not None:
+        assert occluder_radius > 0.0, "occ_los given without an occluder_radius"
+        assert (
+            camera_model == "pinhole"
+        ), f"per-pixel occlusion assumes a pinhole ray, got {camera_model}"
+        assert not with_eval3d, (
+            "per-pixel occlusion is implemented for the 2D-covariance rasteriser "
+            "only; it is not wired into the eval3d/UT path"
+        )
+        if occ_los.dim() == num_batch_dims + 2:
+            assert occ_los.shape == batch_dims + (N, 2), occ_los.shape
+            occ_los = torch.broadcast_to(
+                occ_los[..., None, :, :], batch_dims + (C, N, 2)
+            )
+        else:
+            assert occ_los.shape == batch_dims + (C, N, 2), occ_los.shape
+        if packed:
+            occ_los = occ_los.reshape(B, C, N, 2)[batch_ids, camera_ids, gaussian_ids]
+        # The sphere sits at the world origin, so its camera-space centre is
+        # just the view matrix's translation.
+        centre = viewmats[..., :3, 3]  # [..., C, 3]
+        occ_params = torch.stack(
+            [
+                Ks[..., 0, 0],
+                Ks[..., 1, 1],
+                Ks[..., 0, 2],
+                Ks[..., 1, 2],
+                centre[..., 0],
+                centre[..., 1],
+                centre[..., 2],
+                torch.full_like(Ks[..., 0, 0], occluder_radius * occluder_radius),
+            ],
+            dim=-1,
+        ).detach()  # [..., C, 8]; camera geometry, never optimised
 
     meta.update(
         {
@@ -719,6 +766,8 @@ def rasterization(
                     packed=packed,
                     absgrad=absgrad,
                     is_additive=is_additive,
+                    occ_los=occ_los,
+                    occ_params=occ_params,
                 )
             render_colors.append(render_colors_)
             render_alphas.append(render_alphas_)
@@ -764,6 +813,8 @@ def rasterization(
                 packed=packed,
                 absgrad=absgrad,
                 is_additive=is_additive,
+                occ_los=occ_los,
+                occ_params=occ_params,
             )
     if render_mode in ["ED", "RGB+ED"]:
         # normalize the accumulated depth to get the expected depth

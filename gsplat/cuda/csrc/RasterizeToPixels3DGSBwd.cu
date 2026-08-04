@@ -6,6 +6,7 @@
 
 #include "Common.h"
 #include "Rasterization.h"
+#include "SolarOcclusion.cuh"
 #include "Utils.cuh"
 
 namespace gsplat {
@@ -47,7 +48,11 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
     vec3 *__restrict__ v_conics,       // [..., N, 3] or [nnz, 3]
     scalar_t *__restrict__ v_colors,   // [..., N, CDIM] or [nnz, CDIM]
     scalar_t *__restrict__ v_opacities, // [..., N] or [nnz]
-    const bool is_additive
+    const bool is_additive,
+    // per-pixel solar occlusion; both null to disable (see SolarOcclusion.cuh)
+    const scalar_t *__restrict__ occ_los,    // [I, N, 2] or [nnz, 2]
+    const scalar_t *__restrict__ occ_params, // [I, SOLAR_OCC_PARAMS]
+    scalar_t *__restrict__ v_occ_los         // [I, N, 2] or [nnz, 2]
 ) {
     auto block = cg::this_thread_block();
     uint32_t image_id = block.group_index().x;
@@ -83,6 +88,18 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
     // keep not rasterizing threads around for reading data
     bool inside = (i < image_height && j < image_width);
 
+    // Same per-pixel occlusion geometry as the forward kernel, recomputed
+    // rather than stashed: it is a handful of flops and sharing the helper is
+    // what guarantees the two passes see the identical factor.
+    const bool occ_on = (occ_los != nullptr) && (occ_params != nullptr);
+    float occ_z = SOLAR_OCC_NO_HIT;
+    if (occ_on) {
+        occ_z = solar_occlusion_pixel_z(
+            occ_params + image_id * SOLAR_OCC_PARAMS, px, py
+        );
+    }
+    const bool occ_ray = occ_on && (occ_z < SOLAR_OCC_NO_HIT);
+
     // have all threads in tile process the same gaussians in batches
     // first collect gaussians between range.x and range.y in batches
     // which gaussians to look through in this tile
@@ -103,6 +120,8 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
         reinterpret_cast<vec3 *>(&xy_opacity_batch[block_size]); // [block_size]
     float *rgbs_batch =
         (float *)&conic_batch[block_size]; // [block_size * CDIM]
+    // [block_size]; only allocated by the launcher when occlusion is on
+    vec2 *occ_batch = reinterpret_cast<vec2 *>(&rgbs_batch[block_size * CDIM]);
 
     // this is the T AFTER the last gaussian in this pixel
     float T_final = 1.0f - render_alphas[pix_id];
@@ -149,6 +168,9 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
             for (uint32_t k = 0; k < CDIM; ++k) {
                 rgbs_batch[tr * CDIM + k] = colors[g * CDIM + k];
             }
+            if (occ_on) {
+                occ_batch[tr] = {occ_los[g * 2], occ_los[g * 2 + 1]};
+            }
         }
         // wait for other threads to collect the gaussians in batch
         block.sync();
@@ -165,6 +187,8 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
             vec2 delta;
             vec3 conic;
             float vis;
+            SolarOcclusionFactor occ = {1.0f, 0.0f, 0.0f};
+            float occ_inv_sigma = 0.f;
 
             if (valid) {
                 conic = conic_batch[t];
@@ -175,10 +199,18 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
                                       conic.z * delta.y * delta.y) +
                               conic.y * delta.x * delta.y;
                 vis = __expf(-sigma);
-                alpha = min(0.999f, opac * vis);
-                if (sigma < 0.f || alpha < ALPHA_THRESHOLD) {
+                // Footprint test on the unoccluded alpha, matching the forward
+                // kernel -- see the note there on why the occlusion must not
+                // enter it.
+                if (sigma < 0.f || min(0.999f, opac * vis) < ALPHA_THRESHOLD) {
                     valid = false;
+                } else if (occ_ray) {
+                    occ_inv_sigma = occ_batch[t].y;
+                    occ = solar_occlusion_factor(
+                        occ_z, occ_batch[t].x, occ_inv_sigma
+                    );
                 }
+                alpha = min(0.999f, opac * occ.f * vis);
             }
 
             // if all threads are inactive in this warp, skip this loop
@@ -190,6 +222,7 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
             vec2 v_xy_local = {0.f, 0.f};
             vec2 v_xy_abs_local = {0.f, 0.f};
             float v_opacity_local = 0.f;
+            vec2 v_occ_local = {0.f, 0.f};
             // initialize everything to 0, only set if the lane is valid
             if (valid) {
                 // compute the current T for this gaussian
@@ -227,8 +260,12 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
                         v_alpha += -T_final * ra * accum;
                     }
                 }
-                if (opac * vis <= 0.999f) {
-                    const float v_sigma = -opac * vis * v_alpha;
+                // alpha = min(0.999, opac * occ.f * exp(-sigma)): below the
+                // clamp every factor is differentiable, at it none is, so the
+                // whole block stays inside the same test as before.
+                const float opac_eff = opac * occ.f;
+                if (opac_eff * vis <= 0.999f) {
+                    const float v_sigma = -opac_eff * vis * v_alpha;
                     v_conic_local = {
                         0.5f * v_sigma * delta.x * delta.x,
                         v_sigma * delta.x * delta.y,
@@ -241,7 +278,17 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
                     if (v_means2d_abs != nullptr) {
                         v_xy_abs_local = {abs(v_xy_local.x), abs(v_xy_local.y)};
                     }
-                    v_opacity_local = vis * v_alpha;
+                    v_opacity_local = occ.f * vis * v_alpha;
+                    if (occ_ray) {
+                        // occ.f = Phi(u), u = (z_hit - z_c) * inv_sigma, so
+                        // du/d z_c = -inv_sigma and du/d inv_sigma = z_hit-z_c.
+                        // occ.pdf is already zero wherever Phi is saturated or
+                        // clamped, which zeroes both of these there.
+                        const float v_occ_f = opac * vis * v_alpha * occ.pdf;
+                        v_occ_local = {
+                            -v_occ_f * occ_inv_sigma, v_occ_f * occ.dz
+                        };
+                    }
                 }
 
                 if (!is_additive) {
@@ -258,6 +305,9 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
                 warpSum(v_xy_abs_local, warp);
             }
             warpSum(v_opacity_local, warp);
+            if (v_occ_los != nullptr) {
+                warpSum(v_occ_local, warp);
+            }
             if (warp.thread_rank() == 0) {
                 int32_t g = id_batch[t]; // flatten index in [I * N] or [nnz]
                 float *v_rgb_ptr = (float *)(v_colors) + CDIM * g;
@@ -282,6 +332,11 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
                 }
 
                 gpuAtomicAdd(v_opacities + g, v_opacity_local);
+
+                if (v_occ_los != nullptr) {
+                    gpuAtomicAdd(v_occ_los + 2 * g, v_occ_local.x);
+                    gpuAtomicAdd(v_occ_los + 2 * g + 1, v_occ_local.y);
+                }
             }
         }
     }
@@ -315,9 +370,13 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
     at::Tensor v_conics,                    // [..., N, 3] or [nnz, 3]
     at::Tensor v_colors,                    // [..., N, 3] or [nnz, 3]
     at::Tensor v_opacities,                 // [..., N] or [nnz]
-    const bool is_additive
+    const bool is_additive,
+    const at::optional<at::Tensor> occ_los,    // [..., N, 2] or [nnz, 2]
+    const at::optional<at::Tensor> occ_params, // [..., SOLAR_OCC_PARAMS]
+    at::optional<at::Tensor> v_occ_los         // [..., N, 2] or [nnz, 2]
 ) {
     bool packed = means2d.dim() == 2;
+    const bool occ_on = occ_los.has_value() && occ_params.has_value();
 
     uint32_t N = packed ? 0 : means2d.size(-2); // number of gaussians
     uint32_t I = render_alphas.numel() / (image_height * image_width); // number of images
@@ -332,7 +391,8 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
 
     int64_t shmem_size =
         tile_size * tile_size *
-        (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3) + sizeof(float) * CDIM);
+        (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3) + sizeof(float) * CDIM +
+         (occ_on ? sizeof(vec2) : 0));
 
     if (n_isects == 0) {
         // skip the kernel launch if there are no elements
@@ -387,7 +447,12 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
             reinterpret_cast<vec3 *>(v_conics.data_ptr<float>()),
             v_colors.data_ptr<float>(),
             v_opacities.data_ptr<float>(),
-            is_additive
+            is_additive,
+            occ_on ? occ_los.value().data_ptr<float>() : nullptr,
+            occ_on ? occ_params.value().data_ptr<float>() : nullptr,
+            (occ_on && v_occ_los.has_value())
+                ? v_occ_los.value().data_ptr<float>()
+                : nullptr
         );
 }
 
@@ -416,7 +481,10 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
         at::Tensor v_conics,                                                   \
         at::Tensor v_colors,                                                   \
         at::Tensor v_opacities,                                                \
-        const bool is_additive                                                 \
+        const bool is_additive,                                                \
+        const at::optional<at::Tensor> occ_los,                                \
+        const at::optional<at::Tensor> occ_params,                             \
+        at::optional<at::Tensor> v_occ_los                                     \
     );
 
 __INS__(1)

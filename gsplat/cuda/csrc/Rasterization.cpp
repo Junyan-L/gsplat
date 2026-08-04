@@ -32,7 +32,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> rasterize_to_pixels_3dgs_fwd(
     // intersections
     const at::Tensor tile_offsets, // [..., tile_height, tile_width]
     const at::Tensor flatten_ids,  // [n_isects]
-    const bool is_additive
+    const bool is_additive,
+    const at::optional<at::Tensor> occ_los,   // [..., N, 2] or [nnz, 2]
+    const at::optional<at::Tensor> occ_params // [..., SOLAR_OCC_PARAMS]
 ) {
     DEVICE_GUARD(means2d);
     CHECK_INPUT(means2d);
@@ -46,6 +48,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> rasterize_to_pixels_3dgs_fwd(
     }
     if (masks.has_value()) {
         CHECK_INPUT(masks.value());
+    }
+    TORCH_CHECK(
+        occ_los.has_value() == occ_params.has_value(),
+        "occ_los and occ_params must be given together"
+    );
+    if (occ_los.has_value()) {
+        CHECK_INPUT(occ_los.value());
+        CHECK_INPUT(occ_params.value());
+        TORCH_CHECK(occ_los.value().size(-1) == 2, "occ_los must be [..., 2]");
+        TORCH_CHECK(
+            occ_params.value().size(-1) == 8, "occ_params must be [..., 8]"
+        );
     }
 
     auto opt = means2d.options();
@@ -81,7 +95,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> rasterize_to_pixels_3dgs_fwd(
             renders,                                                           \
             alphas,                                                            \
             last_ids,                                                          \
-            is_additive                                                        \
+            is_additive,                                                       \
+            occ_los,                                                           \
+            occ_params                                                         \
         );                                                                     \
         break;
 
@@ -116,7 +132,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> rasterize_to_pixels_3dgs_fwd(
     return std::make_tuple(renders, alphas, last_ids);
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
 rasterize_to_pixels_3dgs_bwd(
     // Gaussian parameters
     const at::Tensor means2d,                   // [..., N, 2] or [nnz, 2]
@@ -140,7 +156,9 @@ rasterize_to_pixels_3dgs_bwd(
     const at::Tensor v_render_alphas, // [..., image_height, image_width, 1]
     // options
     bool absgrad,
-    const bool is_additive
+    const bool is_additive,
+    const at::optional<at::Tensor> occ_los,   // [..., N, 2] or [nnz, 2]
+    const at::optional<at::Tensor> occ_params // [..., SOLAR_OCC_PARAMS]
 ) {
     DEVICE_GUARD(means2d);
     CHECK_INPUT(means2d);
@@ -159,6 +177,14 @@ rasterize_to_pixels_3dgs_bwd(
     if (masks.has_value()) {
         CHECK_INPUT(masks.value());
     }
+    TORCH_CHECK(
+        occ_los.has_value() == occ_params.has_value(),
+        "occ_los and occ_params must be given together"
+    );
+    if (occ_los.has_value()) {
+        CHECK_INPUT(occ_los.value());
+        CHECK_INPUT(occ_params.value());
+    }
 
     uint32_t channels = colors.size(-1);
 
@@ -169,6 +195,10 @@ rasterize_to_pixels_3dgs_bwd(
     at::Tensor v_means2d_abs;
     if (absgrad) {
         v_means2d_abs = at::zeros_like(means2d);
+    }
+    at::Tensor v_occ_los;
+    if (occ_los.has_value()) {
+        v_occ_los = at::zeros_like(occ_los.value());
     }
 
 #define __LAUNCH_KERNEL__(N)                                                   \
@@ -194,7 +224,11 @@ rasterize_to_pixels_3dgs_bwd(
             v_conics,                                                          \
             v_colors,                                                          \
             v_opacities,                                                       \
-            is_additive                                                        \
+            is_additive,                                                       \
+            occ_los,                                                           \
+            occ_params,                                                        \
+            occ_los.has_value() ? c10::optional<at::Tensor>(v_occ_los)         \
+                                : c10::nullopt                                 \
         );                                                                     \
         break;
 
@@ -227,7 +261,7 @@ rasterize_to_pixels_3dgs_bwd(
 #undef __LAUNCH_KERNEL__
 
     return std::make_tuple(
-        v_means2d_abs, v_means2d, v_conics, v_colors, v_opacities
+        v_means2d_abs, v_means2d, v_conics, v_colors, v_opacities, v_occ_los
     );
 }
 

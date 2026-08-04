@@ -5,6 +5,7 @@
 
 #include "Common.h"
 #include "Rasterization.h"
+#include "SolarOcclusion.cuh"
 
 namespace gsplat {
 
@@ -37,7 +38,10 @@ __global__ void rasterize_to_pixels_3dgs_fwd_kernel(
         *__restrict__ render_colors, // [I, image_height, image_width, CDIM]
     scalar_t *__restrict__ render_alphas, // [I, image_height, image_width, 1]
     int32_t *__restrict__ last_ids,       // [I, image_height, image_width]
-    const bool is_additive
+    const bool is_additive,
+    // per-pixel solar occlusion; both null to disable (see SolarOcclusion.cuh)
+    const scalar_t *__restrict__ occ_los,   // [I, N, 2] or [nnz, 2]
+    const scalar_t *__restrict__ occ_params // [I, SOLAR_OCC_PARAMS]
 ) {
     // each thread draws one pixel, but also timeshares caching gaussians in a
     // shared tile
@@ -69,6 +73,18 @@ __global__ void rasterize_to_pixels_3dgs_fwd_kernel(
     bool inside = (i < image_height && j < image_width);
     bool done = !inside;
 
+    // Per-pixel solar occlusion: where this pixel's ray first meets the opaque
+    // body, once per thread. Rays that miss it (most of the frame) get the
+    // sentinel and then cost nothing per Gaussian.
+    const bool occ_on = (occ_los != nullptr) && (occ_params != nullptr);
+    float occ_z = SOLAR_OCC_NO_HIT;
+    if (occ_on) {
+        occ_z = solar_occlusion_pixel_z(
+            occ_params + image_id * SOLAR_OCC_PARAMS, px, py
+        );
+    }
+    const bool occ_ray = occ_on && (occ_z < SOLAR_OCC_NO_HIT);
+
     // when the mask is provided, render the background color and return
     // if this tile is labeled as False
     if (masks != nullptr && inside && !masks[tile_id]) {
@@ -98,6 +114,8 @@ __global__ void rasterize_to_pixels_3dgs_fwd_kernel(
         reinterpret_cast<vec3 *>(&id_batch[block_size]); // [block_size]
     vec3 *conic_batch =
         reinterpret_cast<vec3 *>(&xy_opacity_batch[block_size]); // [block_size]
+    // [block_size]; only allocated by the launcher when occlusion is on
+    vec2 *occ_batch = reinterpret_cast<vec2 *>(&conic_batch[block_size]);
 
     // current visibility left to render
     // transmittance is gonna be used in the backward pass which requires a high
@@ -131,6 +149,9 @@ __global__ void rasterize_to_pixels_3dgs_fwd_kernel(
             const float opac = opacities[g];
             xy_opacity_batch[tr] = {xy.x, xy.y, opac};
             conic_batch[tr] = conics[g];
+            if (occ_on) {
+                occ_batch[tr] = {occ_los[g * 2], occ_los[g * 2 + 1]};
+            }
         }
 
         // wait for other threads to collect the gaussians in batch
@@ -146,10 +167,37 @@ __global__ void rasterize_to_pixels_3dgs_fwd_kernel(
             const float sigma = 0.5f * (conic.x * delta.x * delta.x +
                                         conic.z * delta.y * delta.y) +
                                 conic.y * delta.x * delta.y;
-            float alpha = min(0.999f, opac * __expf(-sigma));
-            if (sigma < 0.f || alpha < ALPHA_THRESHOLD) {
+            // ALPHA_THRESHOLD bounds how far out a Gaussian's *footprint* is
+            // worth walking, so it has to be tested on the unoccluded alpha.
+            // Folding the occlusion in first shrinks the footprint of exactly
+            // the Gaussians the occlusion dims -- a Gaussian at f=0.02 gets cut
+            // at 1.8 sigma instead of 3.3, keeping 80% of its 2D integral
+            // instead of 99.6%. The per-Gaussian path never had the problem
+            // because there the visibility rides on `colors` and alpha stays
+            // purely geometric; this keeps the two consistent.
+            //
+            // Do not credit this with more than it does. It was proposed as the
+            // cause of the per-pixel path's dim disc (7% at rho=0.005) and that
+            // was wrong: fixing it moved the disc bucket 11.876 -> 11.887, i.e.
+            // not at all. The real effect is ~0.2%, worth keeping only because
+            // it is free and net positive (193 test, full frame 8.329 -> 8.283,
+            // ring 60.88 -> 59.95, off-limb 5.958 -> 5.876).
+            const float alpha_geom = min(0.999f, opac * __expf(-sigma));
+            if (sigma < 0.f || alpha_geom < ALPHA_THRESHOLD) {
                 continue;
             }
+            // The occlusion scales this Gaussian's optical depth along this
+            // ray, so it multiplies the opacity. In the additive model that is
+            // exact (the pixel is linear in the weight); in the alpha-blended
+            // model opac is already 1 - exp(-tau), so scaling it is exact only
+            // in the optically thin limit -- which is the regime this is for.
+            const float occ_f =
+                occ_ray ? solar_occlusion_factor(
+                              occ_z, occ_batch[t].x, occ_batch[t].y
+                          )
+                              .f
+                        : 1.0f;
+            float alpha = min(0.999f, opac * occ_f * __expf(-sigma));
 
             const float next_T = is_additive ? 1.0f : (T * (1.0f - alpha));
             if (!is_additive && (next_T <= 1e-4f)) { // this pixel is done: exclusive
@@ -208,9 +256,12 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernel(
     at::Tensor renders, // [..., image_height, image_width, channels]
     at::Tensor alphas,  // [..., image_height, image_width]
     at::Tensor last_ids, // [..., image_height, image_width]
-    const bool is_additive
+    const bool is_additive,
+    const at::optional<at::Tensor> occ_los,   // [..., N, 2] or [nnz, 2]
+    const at::optional<at::Tensor> occ_params // [..., SOLAR_OCC_PARAMS]
 ) {
     bool packed = means2d.dim() == 2;
+    const bool occ_on = occ_los.has_value() && occ_params.has_value();
 
     uint32_t N = packed ? 0 : means2d.size(-2); // number of gaussians
     uint32_t I = alphas.numel() / (image_height * image_width); // number of images
@@ -224,7 +275,9 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernel(
     dim3 grid = {I, tile_height, tile_width};
 
     int64_t shmem_size =
-        tile_size * tile_size * (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3));
+        tile_size * tile_size *
+        (sizeof(int32_t) + sizeof(vec3) + sizeof(vec3) +
+         (occ_on ? sizeof(vec2) : 0));
 
     // TODO: an optimization can be done by passing the actual number of
     // channels into the kernel functions and avoid necessary global memory
@@ -264,7 +317,9 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernel(
             renders.data_ptr<float>(),
             alphas.data_ptr<float>(),
             last_ids.data_ptr<int32_t>(),
-            is_additive
+            is_additive,
+            occ_on ? occ_los.value().data_ptr<float>() : nullptr,
+            occ_on ? occ_params.value().data_ptr<float>() : nullptr
         );
 }
 
@@ -287,7 +342,9 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernel(
         at::Tensor renders,                                                    \
         at::Tensor alphas,                                                     \
         at::Tensor last_ids,                                                   \
-        const bool is_additive                                                 \
+        const bool is_additive,                                                \
+        const at::optional<at::Tensor> occ_los,                                \
+        const at::optional<at::Tensor> occ_params                              \
     );
 
 __INS__(1)

@@ -35,7 +35,10 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernel(
     at::Tensor renders, // [..., image_height, image_width, channels]
     at::Tensor alphas,  // [..., image_height, image_width]
     at::Tensor last_ids, // [..., image_height, image_width]
-    const bool is_additive = false
+    const bool is_additive = false,
+    // per-pixel solar occlusion, both empty to disable (SolarOcclusion.cuh)
+    const at::optional<at::Tensor> occ_los = c10::nullopt,   // [..., N, 2]
+    const at::optional<at::Tensor> occ_params = c10::nullopt // [..., 8]
 );
 
 template <uint32_t CDIM>
@@ -66,7 +69,11 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
     at::Tensor v_conics,                    // [..., N, 3] or [nnz, 3]
     at::Tensor v_colors,                    // [..., N, 3] or [nnz, 3]
     at::Tensor v_opacities,                 // [..., N] or [nnz]
-    const bool is_additive = false
+    const bool is_additive = false,
+    // per-pixel solar occlusion, both empty to disable (SolarOcclusion.cuh)
+    const at::optional<at::Tensor> occ_los = c10::nullopt,    // [..., N, 2]
+    const at::optional<at::Tensor> occ_params = c10::nullopt, // [..., 8]
+    at::optional<at::Tensor> v_occ_los = c10::nullopt         // [..., N, 2]
 );
 
 /////////////////////////////////////////////////

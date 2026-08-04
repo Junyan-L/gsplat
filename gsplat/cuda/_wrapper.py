@@ -555,6 +555,8 @@ def rasterize_to_pixels(
     packed: bool = False,
     absgrad: bool = False,
     is_additive: bool = False,
+    occ_los: Optional[Tensor] = None,  # [..., N, 2] or [nnz, 2]
+    occ_params: Optional[Tensor] = None,  # [..., 8]
 ) -> Tuple[Tensor, Tensor]:
     """Rasterizes Gaussians to pixels.
 
@@ -572,6 +574,14 @@ def rasterize_to_pixels(
         masks: Optional tile mask to skip rendering GS to masked tiles. [..., tile_height, tile_width]. Default: None.
         packed: If True, the input tensors are expected to be packed with shape [nnz, ...]. Default: False.
         absgrad: If True, the backward pass will compute a `.absgrad` attribute for `means2d`. Default: False.
+        occ_los: Per-Gaussian line-of-sight terms for the per-pixel occlusion by an
+            opaque sphere at the world origin: ``(camera-space z of the centre,
+            1 / sigma_z)``. [..., N, 2] or [nnz, 2]. Must be given together with
+            ``occ_params``; both None disables the occlusion entirely and the kernel
+            is then bit-identical to the unmodified one. See ``SolarOcclusion.cuh``.
+        occ_params: Per-image ``(fx, fy, cx, cy, c_x, c_y, c_z, r^2)``: the pinhole
+            intrinsics, the sphere centre in camera space, and its squared radius.
+            [..., 8].
 
     Returns:
         A tuple:
@@ -595,6 +605,17 @@ def rasterize_to_pixels(
         assert conics.shape == image_dims + (N, 3), conics.shape
         assert colors.shape == image_dims + (N, channels), colors.shape
         assert opacities.shape == image_dims + (N,), opacities.shape
+    assert (occ_los is None) == (
+        occ_params is None
+    ), "occ_los and occ_params must be given together"
+    if occ_los is not None:
+        expected = (nnz, 2) if packed else image_dims + (N, 2)
+        assert occ_los.shape == expected, (occ_los.shape, expected)
+        # one row per image; in packed mode means2d carries no image dims, so
+        # take them from isect_offsets, which is [..., C, tile_h, tile_w]
+        occ_dims = isect_offsets.shape[:-2]
+        assert occ_params.shape == occ_dims + (8,), (occ_params.shape, occ_dims)
+        occ_params = occ_params.contiguous()
     if backgrounds is not None:
         assert backgrounds.shape == image_dims + (channels,), backgrounds.shape
         backgrounds = backgrounds.contiguous()
@@ -670,6 +691,8 @@ def rasterize_to_pixels(
         flatten_ids.contiguous(),
         absgrad,
         is_additive,
+        occ_los.contiguous() if occ_los is not None else None,
+        occ_params,
     )
 
     if padded_channels > 0:
@@ -1271,6 +1294,8 @@ class _RasterizeToPixels(torch.autograd.Function):
         flatten_ids: Tensor,  # [n_isects]
         absgrad: bool,
         is_additive: bool,
+        occ_los: Tensor,  # [..., N, 2] or [nnz, 2], Optional
+        occ_params: Tensor,  # [..., 8], Optional
     ) -> Tuple[Tensor, Tensor]:
         render_colors, render_alphas, last_ids = _make_lazy_cuda_func(
             "rasterize_to_pixels_3dgs_fwd"
@@ -1287,6 +1312,8 @@ class _RasterizeToPixels(torch.autograd.Function):
             isect_offsets,
             flatten_ids,
             is_additive,
+            occ_los,
+            occ_params,
         )
 
         ctx.save_for_backward(
@@ -1300,6 +1327,8 @@ class _RasterizeToPixels(torch.autograd.Function):
             flatten_ids,
             render_alphas,
             last_ids,
+            occ_los,
+            occ_params,
         )
         ctx.width = width
         ctx.height = height
@@ -1328,6 +1357,8 @@ class _RasterizeToPixels(torch.autograd.Function):
             flatten_ids,
             render_alphas,
             last_ids,
+            occ_los,
+            occ_params,
         ) = ctx.saved_tensors
         width = ctx.width
         height = ctx.height
@@ -1341,6 +1372,7 @@ class _RasterizeToPixels(torch.autograd.Function):
             v_conics,
             v_colors,
             v_opacities,
+            v_occ_los,
         ) = _make_lazy_cuda_func("rasterize_to_pixels_3dgs_bwd")(
             means2d,
             conics,
@@ -1359,6 +1391,8 @@ class _RasterizeToPixels(torch.autograd.Function):
             v_render_alphas.contiguous(),
             absgrad,
             is_additive,
+            occ_los,
+            occ_params,
         )
 
         if absgrad:
@@ -1377,14 +1411,16 @@ class _RasterizeToPixels(torch.autograd.Function):
             v_colors,
             v_opacities,
             v_backgrounds,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            None,  # masks
+            None,  # width
+            None,  # height
+            None,  # tile_size
+            None,  # isect_offsets
+            None,  # flatten_ids
+            None,  # absgrad
+            None,  # is_additive
+            v_occ_los if occ_los is not None else None,
+            None,  # occ_params: pure camera geometry, nothing to learn
         )
 
 
