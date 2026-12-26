@@ -1,3 +1,8 @@
+# SPDX-FileCopyrightText: Copyright 2024-2025 the Regents of the University of California, Nerfstudio Team and contributors. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Modified by the ASTER project to pass additive emission and solar visibility through autograd.
+
 import math
 import warnings
 from dataclasses import dataclass

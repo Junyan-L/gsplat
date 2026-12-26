@@ -1,3 +1,8 @@
+// SPDX-FileCopyrightText: Copyright 2025 the Regents of the University of California, Nerfstudio Team and contributors. All rights reserved.
+// The CUB_WRAPPER macro is adapted from PyTorch (BSD-3-Clause).
+// See LICENSE-PyTorch.txt for the copyright notices and terms.
+// Modified by the ASTER project to document the macro attribution.
+
 #pragma once
 
 #include <algorithm>

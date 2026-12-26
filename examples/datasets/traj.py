@@ -1,3 +1,9 @@
+# SPDX-FileCopyrightText: Copyright 2024 the Regents of the University of California, Nerfstudio Team and contributors. All rights reserved.
+# Copyright 2022 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+# Camera paths adapted from MultiNeRF internal/camera_utils.py.
+# Modified by the ASTER project to restore the upstream attribution.
+
 """
 Code borrowed from
 

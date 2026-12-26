@@ -1,3 +1,8 @@
+# SPDX-FileCopyrightText: Copyright 2024-2025 the Regents of the University of California, Nerfstudio Team and contributors. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Modified by the ASTER project to scale emission and support additive rendering and solar occlusion.
+
 import math
 from typing import Dict, Optional, Tuple
 

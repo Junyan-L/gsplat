@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Added by the ASTER project to test per-pixel solar visibility and its gradients.
+
 """Per-pixel occlusion by an opaque sphere: forward, backward, and the regimes.
 
 The kernel change (SolarOcclusion.cuh) multiplies every Gaussian's contribution

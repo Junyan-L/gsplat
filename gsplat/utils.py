@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Copyright 2024-2025 the Regents of the University of California, Nerfstudio Team and contributors. All rights reserved.
+# Modified by the ASTER project to document the projection and depth references.
+# See LICENSE-2DGS.md for the 2DGS excerpts identified below.
+
 import math
 import struct
 import warnings
@@ -231,6 +235,18 @@ def depth_to_normal(
     return normals
 
 
+# This helper matches getProjectionMatrix in 2DGS utils/graphics_utils.py
+# with a device argument for the output. See LICENSE-2DGS.md in this fork.
+#
+# Copyright (C) 2023, Inria
+# GRAPHDECO research group, https://team.inria.fr/graphdeco
+# All rights reserved.
+#
+# This software is free for non-commercial, research and evaluation use
+# under the terms of the LICENSE.md file.
+#
+# For inquiries contact  george.drettakis@inria.fr
+#
 def get_projection_matrix(znear, zfar, fovX, fovY, device="cuda"):
     """Create OpenGL-style projection matrix"""
     tanHalfFovY = math.tan((fovY / 2))
@@ -297,6 +313,7 @@ def get_projection_matrix(znear, zfar, fovX, fovY, device="cuda"):
 #     return normals
 
 
+# The commented depth reference below uses 2DGS point_utils.py (LICENSE-2DGS.md).
 # # ref: https://github.com/hbb1/2d-gaussian-splatting/blob/61c7b417393d5e0c58b742ad5e2e5f9e9f240cc6/utils/point_utils.py#L26
 # def _depths_to_points(
 #     depthmap, world_view_transform, full_proj_transform, fx, fy

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Added by the ASTER project to compute line-of-sight visibility at the solar limb.
+
 #ifndef GSPLAT_CUDA_SOLAR_OCCLUSION_CUH
 #define GSPLAT_CUDA_SOLAR_OCCLUSION_CUH
 

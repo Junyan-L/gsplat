@@ -1,3 +1,9 @@
+// SPDX-FileCopyrightText: Copyright 2025 the Regents of the University of California, Nerfstudio Team and contributors. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Camera projection code adapted from NVIDIA 3DGRUT.
+// Modified by the ASTER project to restore the upstream attribution.
+
 // Some of the code are referenced from 3DGRUT codebase.
 // https://github.com/nv-tlabs/3dgrut
 #pragma once

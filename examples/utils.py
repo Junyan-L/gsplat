@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: Copyright 2024-2025 the Regents of the University of California, Nerfstudio Team and contributors. All rights reserved.
+# Modified by the ASTER project to identify third-party portions in this example.
+# The rotation_6d_to_matrix helper is adapted from PyTorch3D (BSD-3-Clause).
+# Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+# See examples/LICENSE-PyTorch3D.txt for the full notice.
+# The colormap helper is subject to the separate terms in LICENSE-2DGS.md.
+
 import random
 
 import numpy as np
@@ -156,6 +163,18 @@ def set_random_seed(seed: int):
     torch.manual_seed(seed)
 
 
+# The following colormap helper adapts the 2DGS example. Its LICENSE.md
+# is reproduced in LICENSE-2DGS.md at the root of this fork.
+#
+# Copyright (C) 2023, Inria
+# GRAPHDECO research group, https://team.inria.fr/graphdeco
+# All rights reserved.
+#
+# This software is free for non-commercial, research and evaluation use
+# under the terms of the LICENSE.md file.
+#
+# For inquiries contact  george.drettakis@inria.fr
+#
 # ref: https://github.com/hbb1/2d-gaussian-splatting/blob/main/utils/general_utils.py#L163
 def colormap(img, cmap="jet"):
     W, H = img.shape[:2]
